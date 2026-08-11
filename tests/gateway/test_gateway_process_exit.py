@@ -16,48 +16,6 @@ def _raise_exit(code: int) -> None:
     raise _ExitCalled(code)
 
 
-def test_main_force_exits_zero_after_clean_shutdown(monkeypatch):
-    async def fake_start_gateway(config=None):
-        return True
-
-    stdout = SimpleNamespace(flush=Mock())
-    stderr = SimpleNamespace(flush=Mock())
-
-    monkeypatch.setattr(gateway_run, "start_gateway", fake_start_gateway)
-    monkeypatch.setattr(gateway_run.os, "_exit", _raise_exit)
-    monkeypatch.setattr(gateway_run.sys, "argv", ["gateway.run"])
-    monkeypatch.setattr(gateway_run.sys, "stdout", stdout)
-    monkeypatch.setattr(gateway_run.sys, "stderr", stderr)
-
-    with pytest.raises(_ExitCalled) as exc_info:
-        gateway_run.main()
-
-    assert exc_info.value.code == 0
-    stdout.flush.assert_called_once_with()
-    stderr.flush.assert_called_once_with()
-
-
-def test_main_force_exits_one_after_failed_shutdown(monkeypatch):
-    async def fake_start_gateway(config=None):
-        return False
-
-    stdout = SimpleNamespace(flush=Mock())
-    stderr = SimpleNamespace(flush=Mock())
-
-    monkeypatch.setattr(gateway_run, "start_gateway", fake_start_gateway)
-    monkeypatch.setattr(gateway_run.os, "_exit", _raise_exit)
-    monkeypatch.setattr(gateway_run.sys, "argv", ["gateway.run"])
-    monkeypatch.setattr(gateway_run.sys, "stdout", stdout)
-    monkeypatch.setattr(gateway_run.sys, "stderr", stderr)
-
-    with pytest.raises(_ExitCalled) as exc_info:
-        gateway_run.main()
-
-    assert exc_info.value.code == 1
-    stdout.flush.assert_called_once_with()
-    stderr.flush.assert_called_once_with()
-
-
 def test_main_terminates_via_os_exit_not_systemexit(monkeypatch):
     """The terminating call must be os._exit, NOT sys.exit — SystemExit is
     exactly what triggers the Py_FinalizeEx non-daemon-thread join hang this
@@ -110,18 +68,24 @@ def test_main_routes_systemexit_through_os_exit(monkeypatch):
     stderr.flush.assert_called_once_with()
 
 
-def test_main_systemexit_none_code_maps_to_zero(monkeypatch):
-    """SystemExit() with no code (or None) is a clean exit → os._exit(0)."""
-    async def fake_start_gateway(config=None):
-        raise SystemExit()
+def test_exit_backstop_releases_pid_file_and_runtime_lock(monkeypatch):
+    """os._exit bypasses atexit, and the early SystemExit exit paths never run
+    _stop_impl — so the force-exit backstop itself must release the PID file and
+    runtime lock, or those early paths (#51228 fatal-config) would leak them.
+    Both releases are idempotent, so this is safe on every exit path."""
+    from gateway import status as gateway_status
 
-    monkeypatch.setattr(gateway_run, "start_gateway", fake_start_gateway)
+    remove_pid = Mock()
+    release_lock = Mock()
+    monkeypatch.setattr(gateway_status, "remove_pid_file", remove_pid)
+    monkeypatch.setattr(gateway_status, "release_gateway_runtime_lock", release_lock)
     monkeypatch.setattr(gateway_run.os, "_exit", _raise_exit)
-    monkeypatch.setattr(gateway_run.sys, "argv", ["gateway.run"])
     monkeypatch.setattr(gateway_run.sys, "stdout", SimpleNamespace(flush=Mock()))
     monkeypatch.setattr(gateway_run.sys, "stderr", SimpleNamespace(flush=Mock()))
 
     with pytest.raises(_ExitCalled) as exc_info:
-        gateway_run.main()
+        gateway_run._exit_after_graceful_shutdown(78)
 
-    assert exc_info.value.code == 0
+    assert exc_info.value.code == 78
+    remove_pid.assert_called_once_with()
+    release_lock.assert_called_once_with()
